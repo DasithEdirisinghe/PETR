@@ -11,6 +11,7 @@ export PYTHONPATH="$PETR_DIR:${PYTHONPATH:-}"
 export OMP_NUM_THREADS=4
 python -c 'import torch; assert torch.cuda.is_available(), "Run inside an interactive GPU allocation"'
 python experiments/nuscnes_exp/pedestrian_neighbor_trace/install_rule_assignment_gallery.py
+python experiments/nuscnes_exp/pedestrian_neighbor_trace/test_rule_gallery_metadata.py
 python -u experiments/nuscnes_exp/pedestrian_neighbor_trace/export_rule_assignment_gallery.py \
-    --max-batches "${MAX_BATCHES:-20}" \
-    --max-cases-per-category "${MAX_CASES_PER_CATEGORY:-60}"
+    --max-batches "${MAX_BATCHES:-500}" \
+    --target-cases "${TARGET_CASES:-500}"
