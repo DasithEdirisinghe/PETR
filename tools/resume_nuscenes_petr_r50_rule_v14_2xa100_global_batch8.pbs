@@ -1,0 +1,40 @@
+#!/bin/bash -l
+#PBS -N petr_v14_resume
+#PBS -P FPZSJW8432
+#PBS -l select=1:ncpus=12:ngpus=2:mem=80GB:gpu_id=A100
+#PBS -l walltime=48:00:00
+#PBS -r n
+#PBS -m abe
+#PBS -j oe
+
+# Continue to 24 TOTAL epochs; repeated submissions use the newest latest.pth.
+set -euo pipefail
+PETR_DIR=${PETR_DIR:-/home/n12893251/dasith_ws/dev_ws/PETR}
+export PETR_DIR
+cd "$PETR_DIR"
+if [[ "${CONDA_DEFAULT_ENV:-}" != "petr" ]]; then
+    eval "$(conda shell.bash hook)"
+    conda activate petr
+fi
+OUTPUT_DIR=results/petr_r50dcn_gridmask_p4_ray_rule_full_train_v14
+RESUME_FROM=${RESUME_FROM:-$OUTPUT_DIR/latest.pth}
+PORT=${PORT:-29614}
+export RESUME_FROM PORT
+
+test -f "$RESUME_FROM"
+# Verify a full training checkpoint rather than accidentally loading weights only.
+python - "$RESUME_FROM" <<'PYRESUME'
+import sys
+import torch
+checkpoint=torch.load(sys.argv[1],map_location='cpu')
+meta=checkpoint.get('meta',{})
+epoch=int(meta.get('epoch',-1));iteration=int(meta.get('iter',-1))
+assert 0 < epoch < 24, 'Expected an unfinished epoch checkpoint (1-23), got epoch {}'.format(epoch)
+assert iteration > 0, 'Checkpoint is missing its iteration counter'
+assert checkpoint.get('optimizer'), 'Checkpoint must contain optimizer state for a true resume'
+print('V14 resume checkpoint:',sys.argv[1])
+print('Completed epochs: {}; next epoch: {}; target: 24 total epochs'.format(epoch,epoch+1))
+print('Restoring model, optimizer and runner counters; retaining original 24-epoch schedule.')
+PYRESUME
+
+bash tools/train_nuscenes_petr_r50_rule_v14_2gpu_global_batch8.sh

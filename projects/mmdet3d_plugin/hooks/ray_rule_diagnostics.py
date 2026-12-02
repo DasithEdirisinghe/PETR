@@ -235,3 +235,71 @@ class RuleV2DiagnosticsHook(Hook):
             runner.logger.info('Rule V2 switched-pair examples saved to %s', example_path)
             runner.logger.info('Rule V2 assignment changes: %.0f / %.0f GTs',
                                totals.get('changed', 0.0), totals.get('gt', 0.0))
+
+
+@HOOKS.register_module()
+class RuleV3DiagnosticsHook(Hook):
+    """Epoch report from MMCV's already rank-averaged V3 log values."""
+
+    def __init__(self, grad_interval=50, filename='rule_v3_epoch_{epoch}.json'):
+        if grad_interval < 1:
+            raise ValueError('grad_interval must be positive')
+        self.grad_interval, self.filename = grad_interval, filename
+
+    def before_train_epoch(self, runner):
+        self.sums, self.iterations = {}, 0
+        if RayRuleDiagnosticsHook._head(runner).rule_v3_cfg is None:
+            raise RuntimeError('RuleV3DiagnosticsHook requires rule_v3_cfg')
+
+    def before_train_iter(self, runner):
+        RayRuleDiagnosticsHook._head(runner).rule_v3_diagnostics_grad_sample = (
+            self.iterations % self.grad_interval == 0)
+
+    def after_train_iter(self, runner):
+        metrics = {k[len('rule_v3_diag_'):]:float(v)
+                   for k,v in runner.outputs.get('log_vars',{}).items()
+                   if k.startswith('rule_v3_diag_')}
+        if not metrics:
+            raise RuntimeError('V3 diagnostics missing')
+        for key,value in metrics.items():
+            self.sums[key] = self.sums.get(key,0.)+value
+        self.iterations += 1
+
+    def after_train_epoch(self, runner):
+        rank, world = get_dist_info()
+        head = RayRuleDiagnosticsHook._head(runner)
+        s = self.sums
+        valid = max(1.,s.get('ray_valid',0.))
+        samples = max(1.,s.get('grad_sampled',0.))
+        report = dict(epoch=runner.epoch+1,iterations=self.iterations,world_size=world,
+            rule_v3_cfg=head.rule_v3_cfg,
+            refinement=dict(changed_gt_layer_pairs=s.get('refine_changed',0.)*world,
+                changed_fraction=s.get('refine_changed',0.)/max(1.,s.get('hm_positive',0.)),
+                mean_center_gain_m=s.get('refine_center_gain_sum',0.)/max(1.,s.get('refine_changed',0.)),
+                mean_projected_iou_gain=s.get('refine_iou_gain_sum',0.)/max(1.,s.get('refine_changed',0.)),
+                mean_iou3d_gain=s.get('refine_iou3d_gain_sum',0.)/max(1.,s.get('refine_changed',0.)),
+                volume_iou_branch=s.get('refine_volume_iou_branch',0.)*world,
+                zero_iou_center_branch=s.get('refine_zero_iou_center_branch',0.)*world,
+                center_worsened=s.get('refine_center_worsened',0.)*world),
+            negative_category_counts={category:world*sum(s.get('class_{}_negative_{}'.format(c,category),0.)
+                for c in range(head.num_classes)) for category in ('same_class','other_class','background','ambiguous')},
+            mean_losses={k:s.get(k+'_value',0.)/max(1,self.iterations)
+                         for k in ('cls','bbox','ray','rank')},
+            geometry=dict(mean_abs_radial_m=s.get('radial_abs_sum',0.)/valid,
+                          mean_abs_tangential_m=s.get('tangential_abs_sum',0.)/valid,
+                          mean_quality=s.get('quality_sum',0.)/valid,
+                          total_valid_gt_layer_pairs=s.get('ray_valid',0.)*world,
+                          total_missing_view_gt_layer_pairs=s.get('ray_missing_view',0.)*world),
+            ranking=dict(inversion_fraction=s.get('rank_inversions',0.)/max(1.,s.get('rank_pairs',0.)),
+                         margin_violation_fraction=s.get('rank_margin_violations',0.)/max(1.,s.get('rank_pairs',0.)),
+                         scope='global_batch' if head.rule_v3_cfg.get('cross_gpu',True) else 'local_batch'),
+            sampled_output_gradient_norms={k:s.get(k,0.)/samples for k in (
+                'grad_cls_logit_norm','grad_rank_logit_norm','grad_bbox_output_norm','grad_ray_output_norm')},
+            sampled_iterations=int(s.get('grad_sampled',0.)),
+            sums_of_rank_averaged_metrics=s,
+            note='Geometry counts are local counts averaged across ranks; ranking counts are global when cross_gpu=True. All counts aggregate decoder layers. Output gradient norms are not parameter update norms.')
+        if rank == 0:
+            path=os.path.join(runner.work_dir,self.filename.format(epoch=runner.epoch+1))
+            with open(path,'w') as handle:
+                json.dump(report,handle,indent=2)
+            runner.logger.info('Rule V3 diagnostics saved to %s',path)

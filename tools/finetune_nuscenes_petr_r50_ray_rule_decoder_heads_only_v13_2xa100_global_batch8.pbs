@@ -1,0 +1,14 @@
+#!/bin/bash -l
+#PBS -N petr_ray_v13_bs8
+#PBS -P FPZSJW8432
+#PBS -l select=1:ncpus=12:ngpus=2:mem=80GB:gpu_id=A100
+#PBS -l walltime=12:00:00
+#PBS -r n
+#PBS -m abe
+#PBS -j oe
+
+set -euo pipefail
+PETR_DIR=${PETR_DIR:-/home/n12893251/dasith_ws/dev_ws/PETR}
+export PETR_DIR
+cd "$PETR_DIR"
+bash tools/finetune_nuscenes_petr_r50_ray_rule_decoder_heads_only_v13_2gpu_global_batch8.sh

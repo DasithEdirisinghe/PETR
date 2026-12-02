@@ -121,6 +121,7 @@ class PETRHead(AnchorFreeHead):
                  oracle_adapter=None,
                  ray_rule_cfg=None,
                  rule_v2_cfg=None,
+                 rule_v3_cfg=None,
                  **kwargs):
         # NOTE here use `AnchorFreeHead` instead of `TransformerHead`,
         # since it brings inconvenience when the initialization of
@@ -137,10 +138,12 @@ class PETRHead(AnchorFreeHead):
         self.bg_cls_weight = 0
         self.ray_rule_cfg = dict(ray_rule_cfg) if ray_rule_cfg is not None else None
         self.rule_v2_cfg = dict(rule_v2_cfg) if rule_v2_cfg is not None else None
+        self.rule_v3_cfg = dict(rule_v3_cfg) if rule_v3_cfg is not None else None
+        self.rule_v3_diagnostics_grad_sample = False
         self.rule_v2_diagnostics_grad_sample = False
         self.rule_v2_last_examples = []
-        if self.ray_rule_cfg is not None and self.rule_v2_cfg is not None:
-            raise ValueError('ray_rule_cfg and rule_v2_cfg are mutually exclusive')
+        if sum(x is not None for x in (self.ray_rule_cfg,self.rule_v2_cfg,self.rule_v3_cfg)) > 1:
+            raise ValueError('ray_rule_cfg, rule_v2_cfg and rule_v3_cfg are mutually exclusive')
         self.ray_rule_diagnostics_active = False
         self.ray_rule_diagnostics_grad_sample = False
         self.sync_cls_avg_factor = sync_cls_avg_factor
@@ -927,7 +930,19 @@ class PETRHead(AnchorFreeHead):
             gt_bboxes_ignore for _ in range(num_dec_layers)
         ]
         rule_v2_prepared = []
+        rule_v3_prepared = []
         rule_assignments = [None] * num_dec_layers
+        if self.rule_v3_cfg is not None:
+            if img_metas is None:
+                raise ValueError('rule_v3_cfg requires training img_metas')
+            from .rule_v3_loss import layer_losses
+            for layer in range(num_dec_layers):
+                prepared = layer_losses(
+                    all_cls_scores[layer], all_bbox_preds[layer],
+                    gt_bboxes_list, gt_labels_list, img_metas,
+                    self.assigner, self.rule_v3_cfg)
+                rule_v3_prepared.append(prepared)
+                rule_assignments[layer] = prepared[0]
         if self.rule_v2_cfg is not None:
             if img_metas is None:
                 raise ValueError('rule_v2_cfg requires training img_metas')
@@ -1036,6 +1051,33 @@ class PETRHead(AnchorFreeHead):
                             ((total_gradient * expected_sign) <= 0).sum())
                 for name, value in gradient_stats.items():
                     loss_dict['rule_v2_diag_' + name] = all_cls_scores.new_tensor(value)
+        if self.rule_v3_cfg is not None:
+            ray = torch.stack([p[1] for p in rule_v3_prepared]).sum()
+            ranking = torch.stack([p[2] for p in rule_v3_prepared]).sum()
+            loss_dict['loss_rule_v3_ray'] = ray * float(self.rule_v3_cfg.get('ray_weight', .05))
+            loss_dict['loss_rule_v3_rank'] = ranking * float(self.rule_v3_cfg.get('rank_weight', .05))
+            totals = {}
+            for prepared in rule_v3_prepared:
+                for name,value in prepared[3].items():
+                    totals[name] = totals.get(name,0.)+value
+            totals.update(ray_raw=float(ray.detach()),rank_raw=float(ranking.detach()),
+                          ray_value=float(loss_dict['loss_rule_v3_ray'].detach()),
+                          rank_value=float(loss_dict['loss_rule_v3_rank'].detach()),
+                          cls_value=float(torch.stack(losses_cls).sum().detach()),
+                          bbox_value=float(torch.stack(losses_bbox).sum().detach()),
+                          grad_sampled=0., grad_cls_logit_norm=0., grad_rank_logit_norm=0.,
+                          grad_bbox_output_norm=0., grad_ray_output_norm=0.)
+            if self.rule_v3_diagnostics_grad_sample and torch.is_grad_enabled():
+                for name,loss,output in (
+                        ('grad_cls_logit_norm',torch.stack(losses_cls).sum(),all_cls_scores),
+                        ('grad_rank_logit_norm',loss_dict['loss_rule_v3_rank'],all_cls_scores),
+                        ('grad_bbox_output_norm',torch.stack(losses_bbox).sum(),all_bbox_preds),
+                        ('grad_ray_output_norm',loss_dict['loss_rule_v3_ray'],all_bbox_preds)):
+                    grad = torch.autograd.grad(loss,output,retain_graph=True,allow_unused=True)[0]
+                    totals[name] = float(grad.detach().norm()) if grad is not None else 0.
+                totals['grad_sampled'] = 1.
+            for name,value in totals.items():
+                loss_dict['rule_v3_diag_'+name] = all_cls_scores.new_tensor(value)
         if self.ray_rule_cfg is not None:
             if img_metas is None:
                 raise ValueError('ray_rule_cfg requires training img_metas')
